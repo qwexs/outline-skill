@@ -109,6 +109,7 @@ try {
     console.log(`Collection: ${doc.collection.name || 'N/A'}`);
   }
   console.log(`ID: ${doc.id}`);
+  console.log(`Revision: ${doc.revision ?? 'unavailable'}`);
   if (selected) {
     console.log(`Selected lines: ${startLine}-${endLine} of ${allLines.length}`);
   }

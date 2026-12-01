@@ -42,9 +42,11 @@ curl -X POST https://your-outline.example.com/api/documents.search \
 **Parameters:**
 | Field | Type | Description |
 |------|-----|----------|
-| `query` | string | Search query (required) |
+| `query` | string | Search terms. Outline 1.13 also supports searching with filters alone. |
 | `collectionId` | string | Filter by collection |
-| `userId` | string | Filter by author |
+| `userId` | string | Filter by collaborator |
+| `documentId` | string | Scope the search to this document and its descendants |
+| `filters` | array | Outline 1.13. Use `createdById` with `operator: "eq"` and the user UUID for the original author. Supply collection, subtree and date conditions in this array as well. |
 | `dateFilter` | string | `day`, `week`, `month`, `year` |
 | `limit` | number | Max results (default 25) |
 | `offset` | number | Pagination offset |
@@ -130,6 +132,7 @@ curl -X POST https://your-outline.example.com/api/documents.update \
   -H "Content-Type: application/json" \
   -d '{
     "id": "document-uuid",
+    "lastRevision": 7,
     "title": "Updated Title",
     "text": "New content",
     "editMode": "append"
@@ -143,6 +146,7 @@ curl -X POST https://your-outline.example.com/api/documents.update \
   -H "Content-Type: application/json" \
   -d '{
     "id": "document-uuid",
+    "lastRevision": 7,
     "editMode": "patch",
     "findText": "## Old section\n\nparagraph",
     "text": "## New section\n\nupdated paragraph",
@@ -159,7 +163,7 @@ curl -X POST https://your-outline.example.com/api/documents.update \
 | `editMode` | string | `replace` \| `append` \| `prepend` \| `patch` |
 | `findText` | string | Exact markdown substring for `editMode=patch` (required) |
 | `append` | boolean | **Deprecated** — use `editMode: "append"` |
-| `parentDocumentId` | string \| null | Change parent. UUID or `null` (collection root) |
+| `lastRevision` | integer | Expected document revision from documents.info. Outline 1.13 rejects a stale write. |
 | `done` | boolean | Finish the editing session |
 
 **Important:** for surgical agent edits prefer `editMode: "patch"` + `findText` — it keeps rich formatting outside the match. `append: true` still works (mapped to `editMode=append`) but is deprecated.
@@ -257,7 +261,7 @@ curl -X POST https://your-outline.example.com/api/documents.move \
 **⚠️ Gotcha.** Outline API **silently ignores unknown fields** in the POST body and returns `ok: true` together with the current (unchanged) document. Parameter names are fixed: `parentDocumentId` (NOT `parentDocument`, NOT `parentId`). To confirm a move actually happened, post-check via `documents.info` and compare `parentDocumentId` / `collectionId` with the expected values.
 
 **When to use which:**
-- Changing only the parent inside one collection → `documents.update` with `parentDocumentId` (cheaper, no `collectionId` required).
+- Changing the parent inside one collection → `documents.move` with `parentDocumentId`.
 - Moving to another collection (and optionally setting a parent) → `documents.move`.
 
 #### `documents.duplicate`

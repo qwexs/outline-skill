@@ -205,6 +205,25 @@ function getInstanceConfig(name) {
   );
 }
 
+/**
+ * A self-hosted server reports the running version. A scoped token or hosted
+ * instance can omit this endpoint; only then consult its explicit local setting.
+ */
+export async function hasVerifiedOutlineVersion(major, minor) {
+  const instance = resolveInstanceName();
+  let version;
+  try {
+    const response = await getClient(instance).makeRequest('installation.info', {});
+    version = response.data?.version;
+  } catch (error) {
+    if (error.status !== 403 && error.status !== 404) throw error;
+    version = getInstanceConfig(instance).raw.verifiedVersion;
+  }
+  const match = typeof version === 'string' && /^v?(\d+)\.(\d+)\.\d+(?:\+[a-zA-Z0-9.-]+)?$/.exec(version);
+  if (!match) return false;
+  return Number(match[1]) > major || (Number(match[1]) === major && Number(match[2]) >= minor);
+}
+
 function createClient(resolved) {
   const clientBaseUrl = resolved.baseUrl;
   const clientToken = resolved.apiToken;
@@ -238,11 +257,17 @@ function createClient(resolved) {
     });
 
     if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw new Error(`[${name}] API error ${res.status}: ${text}`);
+      await res.body?.cancel().catch(() => {});
+      throw Object.assign(new Error(`[${name}] ${endpoint} returned HTTP ${res.status}`), {
+        status: res.status,
+      });
     }
 
-    return await res.json();
+    try {
+      return await res.json();
+    } catch {
+      throw new Error(`[${name}] ${endpoint} returned an invalid JSON response`);
+    }
   }
 
   function guessContentType(fileName) {
@@ -288,11 +313,21 @@ function createClient(resolved) {
       headers.Authorization = `Bearer ${clientToken}`;
     }
 
-    const res = await fetch(absoluteUrl, {
-      method: 'POST',
-      headers,
-      body: fd,
-    });
+    return transferFile(absoluteUrl, { method: 'POST', headers, body: fd });
+  }
+
+  async function transferFile(url, init) {
+    let res;
+    try {
+      res = await fetch(url, { ...init, redirect: 'error' });
+    } catch {
+      // Signed URLs and storage errors can contain credentials.
+      throw new Error(`[${name}] File upload was not confirmed`);
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`[${name}] File upload returned HTTP ${res.status}`);
+    }
 
     const text = await res.text().catch(() => '');
     let parsed = text;
@@ -301,15 +336,27 @@ function createClient(resolved) {
     } catch {
       /* keep raw */
     }
+    return { status: res.status, ok: true, url, body: parsed };
+  }
 
-    if (!res.ok) {
-      const detail = typeof parsed === 'string' ? parsed : JSON.stringify(parsed);
-      throw new Error(
-        `[${name}] Upload to ${absoluteUrl} failed ${res.status}: ${String(detail).slice(0, 500)}`
-      );
+  async function uploadPut(data, filePath) {
+    if (typeof data.url !== 'string' || !data.url || !data.headers || typeof data.headers !== 'object')
+      throw new Error('Attachments API returned an incomplete signed PUT destination.');
+    let url, headers;
+    try {
+      url = new URL(data.url, clientOrigin);
+      headers = new Headers(data.headers);
+    } catch {
+      throw new Error('Attachments API returned an invalid signed PUT destination.');
     }
-
-    return { status: res.status, ok: true, url: absoluteUrl, body: parsed };
+    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password ||
+        ['authorization', 'cookie', 'proxy-authorization', 'host', 'transfer-encoding'].some(key => headers.has(key)))
+      throw new Error('Attachments API returned an invalid signed PUT destination.');
+    const bytes = readFileSync(filePath);
+    if (headers.has('content-length') && headers.get('content-length') !== String(bytes.length))
+      throw new Error('Attachment size changed before upload.');
+    // The signed URL and its storage headers authorize the request without the Outline token.
+    return transferFile(url.href, { method: 'PUT', headers, body: bytes });
   }
 
   /**
@@ -335,12 +382,18 @@ function createClient(resolved) {
     const res = await makeRequest('attachments.create', body);
     const data = res.data || {};
     const attachment = data.attachment || data;
-    const uploadUrl = data.uploadUrl;
-    const form = data.form;
-
-    let uploadStatus = null;
-    if (uploadUrl) {
-      uploadStatus = await uploadToSignedUrl(uploadUrl, form, filePath, type, fileName);
+    let uploadStatus;
+    try {
+      if (data.mode === 'put') {
+        uploadStatus = await uploadPut(data, filePath);
+      } else if ((data.mode === undefined || data.mode === 'post') && typeof data.uploadUrl === 'string' && data.uploadUrl) {
+        uploadStatus = await uploadToSignedUrl(data.uploadUrl, data.form, filePath, type, fileName);
+      } else {
+        throw new Error('Attachment may have been allocated, but the API did not return a supported upload destination. File bytes were not sent.');
+      }
+    } catch (error) {
+      if (typeof attachment?.id === 'string') error.attachmentId = attachment.id;
+      throw error;
     }
 
     const redirectPath =

@@ -1,20 +1,27 @@
 #!/usr/bin/env node
-import { makeRequest, uploadAttachment, getDocumentBreadcrumb } from './lib/outline-api.js';
+import { getClient, useInstance, makeRequest, uploadAttachment, getDocumentBreadcrumb, hasVerifiedOutlineVersion } from './lib/outline-api.js';
+import { documentRevision, updateAtRevision } from './lib/document-revision.js';
 import { printCleaned, unlinkTempSources } from './lib/temp-source.js';
 import { readFileSync, existsSync } from 'fs';
+import { parseArgs } from 'node:util';
 
-const args = process.argv.slice(2);
-const get = (flag) => { const i = args.indexOf(flag); return i !== -1 && i + 1 < args.length ? args[i + 1] : null; };
-const has = (flag) => args.includes(flag);
-
-const getMulti = (flag) => {
-  const result = [];
-  for (let i = 0; i < args.length - 1; i++) {
-    if (args[i] === flag) result.push(args[i + 1]);
-  }
-  return result;
-};
-
+const string = { type: 'string' };
+const boolean = { type: 'boolean' };
+let options;
+try {
+  ({ values: options } = parseArgs({
+    options: {
+      id: string, instance: { ...string, short: 'i', multiple: true }, title: string, text: string,
+      'text-file': string, mode: string, find: string, 'find-file': string,
+      'last-revision': { ...string, multiple: true }, attach: { ...string, multiple: true },
+      'attach-name': string, help: boolean, keep: boolean, json: boolean,
+    },
+    strict: true,
+  }));
+} catch (error) {
+  console.error(`Error: ${error.message}`);
+  process.exit(1);
+}
 const VALID_MODES = ['replace', 'append', 'prepend', 'patch'];
 
 function countOccurrences(text, needle) {
@@ -23,13 +30,13 @@ function countOccurrences(text, needle) {
   let index = 0;
   while ((index = text.indexOf(needle, index)) !== -1) {
     count += 1;
-    index += needle.length;
+    index += 1;
   }
   return count;
 }
 
 function readFlagFile(flag) {
-  const filePath = get(flag);
+  const filePath = options[flag.slice(2)];
   if (!filePath) return null;
   if (!existsSync(filePath)) {
     console.error(`Error: ${flag} path does not exist: ${filePath}`);
@@ -45,10 +52,12 @@ function stripOneTrailingNewline(s) {
   return s;
 }
 
-if (has('--help') || !get('--id')) {
-  console.log(`Usage: update.js --id <uuid> [--instance <name>] [--title <text>] [--text <markdown>] [--text-file <path>] [--mode <replace|append|prepend|patch>] [--find <markdown>] [--find-file <path>] [--json] [--keep] [--attach <file> ...] [--attach-name <name>]`);
+if (options.help || !options.id) {
+  console.log(`Usage: update.js --id <uuid> [--instance <name>] [--last-revision <N>] [--title <text>] [--text <markdown>] [--text-file <path>] [--mode <replace|append|prepend|patch>] [--find <markdown>] [--find-file <path>] [--json] [--keep] [--attach <file> ...] [--attach-name <name>]`);
   console.log(`Content source priority: --text-file > --text > stdin.`);
   console.log(``);
+  console.log(`--last-revision <N>  Base edits on the revision returned by read.js. Without this flag, use the revision read at command start.`);
+  console.log(`                     Server-side revision checks require an Outline version supporting lastRevision.`);
   console.log(`Modes:`);
   console.log(`  replace   Replace entire document body (must be explicit)`);
   console.log(`  append    Append text to end (uses editMode=append)`);
@@ -64,48 +73,36 @@ if (has('--help') || !get('--id')) {
   console.log(`--keep              Keep --text-file/--find-file/--attach paths under tmp/temp/.tmp (default: delete after success)`);
   console.log(`--attach <file>     Attach a file to the document. Can be repeated.`);
   console.log(`--attach-name <n>   Display name for the last --attach file (optional).`);
-  process.exit(has('--help') ? 0 : 1);
+  process.exit(options.help ? 0 : 1);
 }
 
-function buildUpdateBody({ id, title, text, mode, findText }) {
-  const body = { id, done: true };
+function buildUpdateBody({ title, text, mode, findText }) {
+  const body = { done: true };
   if (title) body.title = title;
-
-  if (text != null && text !== undefined) {
-    if (mode === 'append') {
-      body.text = text;
-      body.editMode = 'append';
-    } else if (mode === 'prepend') {
-      body.text = text;
-      body.editMode = 'prepend';
-    } else if (mode === 'patch') {
-      body.text = text;
-      body.editMode = 'patch';
-      body.findText = findText;
-    } else {
-      // replace
-      body.text = text;
-      body.editMode = 'replace';
-    }
+  if (text != null) {
+    body.text = text;
+    body.editMode = mode;
+    if (mode === 'patch') body.findText = findText;
   }
-
   return body;
 }
 
 try {
   let text = readFlagFile('--text-file');
-  if (text == null && get('--text') != null) {
-    text = get('--text');
+  if (text == null && options.text !== undefined) {
+    text = options.text;
   }
   if (text == null && !process.stdin.isTTY) {
-    text = readFileSync(0, 'utf-8');
+    const input = readFileSync(0, 'utf-8');
+    // An empty stdin is common for title-only and attachment-only commands.
+    if (input || options.mode || options.find || options['find-file']) text = input;
   }
 
   const findFromFile = readFlagFile('--find-file');
-  const findText = findFromFile != null ? stripOneTrailingNewline(findFromFile) : get('--find');
+  const findText = findFromFile != null ? stripOneTrailingNewline(findFromFile) : options.find;
   // Never silently turn a text update into a destructive whole-document replace.
   // `--find` / `--find-file` is unambiguous, so preserve a convenient safe shorthand for patches.
-  const mode = get('--mode') || (findText ? 'patch' : null);
+  const mode = options.mode || (findText ? 'patch' : null);
   if (mode && !VALID_MODES.includes(mode)) {
     console.error(`Error: invalid --mode "${mode}". Allowed: ${VALID_MODES.join(', ')}`);
     process.exit(1);
@@ -128,177 +125,120 @@ try {
     }
   }
 
-  const attachFiles = getMulti('--attach');
-  const attachName = get('--attach-name');
-  const id = get('--id');
+  const files = options.attach ?? [];
+  const attachName = options['attach-name'];
+  const title = options.title;
+  const attachFiles = files.filter(path => {
+    if (existsSync(path)) return true;
+    console.error(`Warning: file not found, skipping: ${path}`);
+    return false;
+  });
+  if (text == null && !title && !attachFiles.length)
+    throw new Error('Nothing to update. Provide text, a title or a file to attach.');
 
+  const revisions = options['last-revision'] ?? [];
+  const supplied = revisions[0];
+  if (revisions.length > 1 || (supplied !== undefined &&
+      (!/^[1-9]\d*$/.test(supplied) || !Number.isSafeInteger(Number(supplied))))) {
+    throw new Error('--last-revision expects one positive integer.');
+  }
+  if (options.instance) {
+    const [instance] = options.instance;
+    if (options.instance.length > 1 || !instance || instance === '=')
+      throw new Error('--instance expects one instance name.');
+    // parseArgs keeps the '=' for the legacy short form -i=name.
+    useInstance(instance.replace(/^=/, ''));
+  }
+  if (!(await hasVerifiedOutlineVersion(1, 10))) {
+    if (supplied !== undefined)
+      throw new Error('Cannot guarantee --last-revision. This operation requires Outline 1.10 or later. If installation.info is unavailable, configure verifiedVersion after checking the server version. Otherwise edit the page in Outline.');
+    console.error('Warning: server-side revision protection is unverified. Another editor’s changes may be overwritten.');
+  }
+  const lookup = options.id;
+  let result = await makeRequest('documents.info', { id: lookup });
+  const initial = result.data;
+  const id = initial?.id;
+  if (/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(lookup) && id?.toLowerCase() !== lookup.toLowerCase())
+    throw new Error('The server returned a different document. No edit was sent.');
+  const revision = documentRevision(initial, id);
+  if (supplied !== undefined && Number(supplied) !== revision)
+    throw new Error(`Revision conflict: expected ${supplied}, current revision ${revision}. Read the page before editing.`);
   if (mode === 'patch') {
-    const current = await makeRequest('documents.info', { id });
-    const matches = countOccurrences(current.data?.text || '', findText);
-    if (matches !== 1) {
-      console.error(`Error: --find must match exactly once in the current document; found ${matches} matches.`);
-      console.error(`Read the document again and provide a larger, unique markdown fragment.`);
-      process.exit(1);
-    }
+    const matches = countOccurrences(initial.text || '', findText);
+    if (matches !== 1)
+      throw new Error(`--find must match exactly once in the current document; found ${matches} matches. Read the page and choose a unique Markdown fragment.`);
   }
 
-  // If there are attachments, update text first (if any), then attach.
-  if (attachFiles.length > 0) {
-    if (text != null || get('--title')) {
-      if (text != null || mode === 'patch') {
-        const body = buildUpdateBody({
-          id,
-          title: get('--title'),
-          text: text != null ? text : undefined,
-          mode,
-          findText,
-        });
-        // Title-only without text
-        if (text == null) {
-          delete body.text;
-          delete body.editMode;
-          delete body.findText;
-        }
-        await makeRequest('documents.update', body);
-      } else if (get('--title')) {
-        await makeRequest('documents.update', { id, title: get('--title'), done: true });
-      }
+  const links = [];
+  let baseSaved = false;
+  let uploading = false;
+  try {
+    if (text != null || title) {
+      result = await updateAtRevision(makeRequest, id, revision, buildUpdateBody({ title, text, mode, findText }));
+      baseSaved = true;
     }
-
-    const attachedLinks = [];
-    for (let i = 0; i < attachFiles.length; i++) {
-      const filePath = attachFiles[i];
-      if (!existsSync(filePath)) {
-        console.error(`Warning: file not found, skipping: ${filePath}`);
-        continue;
-      }
-
-      const ext = filePath.toLowerCase().split('.').pop();
-      const mimeMap = {
-        pdf: 'application/pdf',
-        md: 'text/markdown',
-        txt: 'text/plain',
-        json: 'application/json',
-        csv: 'text/csv',
-        png: 'image/png',
-        jpg: 'image/jpeg',
-        jpeg: 'image/jpeg',
-        gif: 'image/gif',
-        webp: 'image/webp',
-        svg: 'image/svg+xml',
-        xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-        zip: 'application/zip',
-      };
-      const contentType = mimeMap[ext] || 'application/octet-stream';
-
-      let name;
-      if (i === attachFiles.length - 1 && attachName) {
-        name = attachName;
-      } else {
-        name = filePath.split(/[/\\]/).pop();
-      }
-
+    for (const [index, path] of files.entries()) {
+      if (!attachFiles.includes(path)) continue;
+      uploading = true;
       const { attachment } = await uploadAttachment({
-        filePath,
-        name,
-        contentType,
+        filePath: path,
+        name: index === files.length - 1 ? attachName || undefined : undefined,
+        contentType: getClient().guessContentType(path),
         documentId: id,
       });
-
-      const link = `[${attachment.name}](/api/attachments.redirect?id=${attachment.id})`;
-      attachedLinks.push(link);
+      if (!attachment?.id || typeof attachment.name !== 'string')
+        throw new Error('Attachment response did not identify the uploaded file.');
+      links.push(`[${attachment.name}](/api/attachments.redirect?id=${attachment.id})`);
+      uploading = false;
     }
-
-    if (attachedLinks.length > 0) {
-      const attachText = '\n\n---\n\n**Attachments:**\n' + attachedLinks.map(l => `- ${l}`).join('\n');
-      await makeRequest('documents.update', {
-        id,
-        text: attachText,
-        editMode: 'append',
-        done: true,
-      });
+    if (links.length) {
+      const attachmentText = '\n\n---\n\n**Attachments:**\n' + links.map(link => '- ' + link).join('\n');
+      result = await updateAtRevision(makeRequest, id, result.data.revision, { text: attachmentText, editMode: 'append', done: true });
     }
-
-    const updated = await makeRequest('documents.info', { id });
-    const doc = updated.data;
-    let breadcrumb = null;
-    try {
-      breadcrumb = await getDocumentBreadcrumb(doc);
-    } catch {
-      /* non-fatal */
+  } catch (error) {
+    if (baseSaved || uploading || links.length) {
+      const state = [
+        `Partial operation on ${id}.`,
+        baseSaved ? `Document edit confirmed at revision ${result.data.revision}.` : 'No initial document edit.',
+        `Confirmed uploads: ${links.length}.`,
+      ];
+      if (uploading) state.push(error.attachmentId
+        ? `Attachment allocated: ${error.attachmentId}. Its upload was not confirmed.`
+        : 'The current upload may have been allocated.');
+      state.push('Attachment links were not confirmed. Inspect the document and attachments before retrying.');
+      console.error(state.join(' '));
     }
+    throw error;
+  }
 
-    const cleaned = unlinkTempSources(
-      [get('--text-file'), get('--find-file'), ...attachFiles],
-      { keep: has('--keep') }
-    );
-
-    if (has('--json')) {
-      console.log(JSON.stringify({ ...updated, breadcrumb, cleaned }, null, 2));
-      process.exit(0);
-    }
-
-    console.log(`✅ Document updated\n`);
-    console.log(`ID: ${doc.id}`);
-    console.log(`Title: ${doc.title}`);
-    console.log(`Mode: ${mode}`);
-    if (breadcrumb?.path) console.log(`Path: ${breadcrumb.path}`);
-    console.log(`URL: ${doc.url || 'N/A'}`);
-    if (attachedLinks.length > 0) {
-      console.log(`Attachments: ${attachedLinks.length} file(s) attached`);
-      attachedLinks.forEach(l => console.log(`  - ${l}`));
-    }
-    printCleaned(cleaned);
+  const doc = result.data;
+  let breadcrumb = null;
+  try {
+    breadcrumb = await getDocumentBreadcrumb(doc);
+  } catch {
+    /* non-fatal */
+  }
+  const cleaned = unlinkTempSources(
+    [options['text-file'], options['find-file'], ...attachFiles], { keep: options.keep }
+  );
+  if (options.json) {
+    console.log(JSON.stringify({ ...result, breadcrumb, cleaned }, null, 2));
   } else {
-    // No attachments — main flow
-    if (text == null && !get('--title')) {
-      console.error(`Error: nothing to update. Provide --text-file/--text/--title or stdin.`);
-      process.exit(1);
-    }
-
-    const body = buildUpdateBody({
-      id,
-      title: get('--title'),
-      text: text != null ? text : undefined,
-      mode,
-      findText,
-    });
-    if (text == null) {
-      delete body.text;
-      delete body.editMode;
-      delete body.findText;
-    }
-
-    const res = await makeRequest('documents.update', body);
-    const doc = res.data;
-    let breadcrumb = null;
-    try {
-      breadcrumb = await getDocumentBreadcrumb(doc);
-    } catch {
-      /* non-fatal */
-    }
-
-    const cleaned = unlinkTempSources(
-      [get('--text-file'), get('--find-file')],
-      { keep: has('--keep') }
-    );
-
-    if (has('--json')) {
-      console.log(JSON.stringify({ ...res, breadcrumb, cleaned }, null, 2));
-      process.exit(0);
-    }
-
-    console.log(`✅ Document updated\n`);
+    console.log('✅ Document updated\n');
     console.log(`ID: ${doc.id}`);
     console.log(`Title: ${doc.title}`);
-    console.log(`Mode: ${mode}`);
+    console.log(`Revision: ${doc.revision}`);
+    if (mode) console.log(`Mode: ${mode}`);
     if (mode === 'patch' && findText) {
       const preview = findText.length > 60 ? findText.slice(0, 60) + '…' : findText;
       console.log(`Find: ${preview.replace(/\n/g, '\\n')}`);
     }
     if (breadcrumb?.path) console.log(`Path: ${breadcrumb.path}`);
     console.log(`URL: ${doc.url || 'N/A'}`);
+    if (links.length) {
+      console.log(`Attachments: ${links.length} file(s) attached`);
+      links.forEach(link => console.log(`  - ${link}`));
+    }
     printCleaned(cleaned);
   }
 } catch (e) {

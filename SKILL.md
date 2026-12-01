@@ -48,6 +48,8 @@ Multiple Outline instances are supported in one skill.
 }
 ```
 
+The skill checks the running server using `installation.info`. For a hosted instance or a token that receives HTTP 403/404 for that method, the administrator can set `verifiedVersion` to the confirmed installed version in that instance entry. Recheck the setting after an upgrade or rollback.
+
 Legacy single-instance still works: `{ "baseUrl": "https://.../api" }`.
 
 Template: `config.example.json`. Instance names are arbitrary keys; the env suffix is `UPPER_SNAKE` of the name.
@@ -90,6 +92,10 @@ Order: `--instance`/`-i` → env `OUTLINE_INSTANCE` → `config.defaultInstance`
 bun scripts/search.js --query "deployment"
 bun scripts/search.js --query "api" --collection <id> --date-filter month
 bun scripts/search.js --query "bug" --limit 10 --json
+# Original author, narrowed to a collection and time period (Outline 1.13)
+bun scripts/search.js --created-by <user-uuid> --collection <collection-uuid> --date-filter week
+# A page and its descendants
+bun scripts/search.js --within <document-uuid> --query "deployment"
 ```
 
 ### Read a document
@@ -208,6 +214,16 @@ bun scripts/create.js --help
 
 ### Update a document
 
+For a change based on a page you read earlier, use the revision from that read (`Revision: N` or `.data.revision` in JSON). Pass it to the update, including title changes and full-page replacements.
+
+```bash
+bun scripts/read.js --id <document-uuid>
+# If the returned revision was 7:
+bun scripts/update.js --id <document-uuid> --last-revision 7 --find "Old value" --text "New value"
+```
+
+Without `--last-revision`, the command uses the revision it reads at startup. On Outline 1.13 the server checks that revision when saving. Outline 1.9.2 ignores this field, so use the Outline editor there for work that requires protection from concurrent edits. On a conflict, read the current document and reassess the edit. If a create or upload has partly succeeded, inspect the reported document ID and uploaded files before retrying. Keep local sources until you confirm the result.
+
 Body source priority: `--text-file` > `--text` > stdin. `update.js` takes `--text-file`, not `--file`.
 
 ```bash
@@ -270,7 +286,9 @@ bun scripts/tree.js --collection <id> --json
 
 ### Attachments
 
-Outline uses a **two-phase upload**:
+Outline allocates an attachment before receiving its bytes. Local storage commonly requests multipart POST. When S3 returns `mode: "put"`, upload the bytes to the supplied signed URL with its signed headers. A successful allocation alone leaves the file pending.
+
+For multipart POST:
 1. `attachments.create` with `name` / `contentType` / `size` / optional `documentId` (no base64) → `{ attachment, uploadUrl, form }`
 2. multipart POST of the file to `uploadUrl` (often a relative `/api/files.create` or a signed S3 URL) with the `form` fields + `file`
 
@@ -368,7 +386,7 @@ bun scripts/move.js --id <id> --parent <parent-id> --expect-parent <parent-id>
 ```
 
 > The field name is `parentDocumentId` (NOT `parentDocument`, NOT `parentId`).
-> To change only the parent without changing collection, `documents.update` also accepts `parentDocumentId` (see `references/api-reference.md`).
+> Use `move.js` for parent changes within the same collection as well as moves between collections.
 
 ### Export/Import
 ```bash
@@ -459,8 +477,7 @@ bun scripts/read.js --id <doc-id> --json | jq '.data.parentDocumentId'
 bun scripts/move.js --id <doc-id> --parent <new-parent-id> --expect-parent <new-parent-id>
 
 # Exit code 2 — Outline ignored the field; check the name (`parentDocumentId`)
-# and that you are not mixing endpoints: to change parent inside a collection,
-# both documents.update (with parentDocumentId) and documents.move work.
+# and confirm the parent using documents.info. Use documents.move for moves.
 ```
 
 ## 📚 Documentation

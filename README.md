@@ -95,6 +95,23 @@ bun scripts/list-collections.js
 
 Every script supports `--json` for machine-readable output and `--help` for the full flag reference.
 
+On Outline 1.13, you can find documents by original author or within a page and its descendants. Filters also work without a keyword.
+
+```bash
+bun scripts/search.js --created-by <user-uuid> --collection <collection-uuid> --date-filter month
+bun scripts/search.js --within <parent-document-uuid> --query "release"
+```
+
+The CLI checks the running server via `installation.info` before using version-specific features. If a hosted instance or scoped token cannot access that endpoint (HTTP 403/404), an administrator can record its independently confirmed version as `"verifiedVersion": "1.13.0"` inside that instance in `config.json`. Update this value when the server changes. A version returned by the server takes precedence.
+
+For edits based on an earlier read, pass the displayed revision. For example, if the page showed revision 7:
+
+```bash
+bun scripts/update.js --id <document-uuid> --last-revision 7 --find "Draft" --text "Approved"
+```
+
+A newer revision requires another read and a decision about the change. The same check applies when adding attachment links. If a command reports partial completion, open the existing document by its returned ID before deciding what remains to be done.
+
 ## Commands
 
 | Script | Purpose |

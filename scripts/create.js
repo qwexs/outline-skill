@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { makeRequest, uploadAttachment, getDocumentBreadcrumb } from './lib/outline-api.js';
+import { makeRequest, uploadAttachment, getDocumentBreadcrumb, hasVerifiedOutlineVersion } from './lib/outline-api.js';
+import { documentRevision, updateAtRevision } from './lib/document-revision.js';
 import { printCleaned, unlinkTempSources } from './lib/temp-source.js';
 import { readFileSync, existsSync } from 'fs';
 
@@ -75,6 +76,16 @@ if (filePath && !existsSync(filePath)) {
   process.exit(1);
 }
 
+const attachFiles = getMulti('--attach');
+for (const path of attachFiles) {
+  if (!existsSync(path)) {
+    console.error(`Error: attachment file not found: ${path}`);
+    process.exit(1);
+  }
+}
+
+let createdDocument;
+const attachedLinks = [];
 try {
   let text = '';
   let usedSource = null;
@@ -120,21 +131,20 @@ try {
   if (templateId) body.templateId = templateId;
   if (has('--publish')) body.publish = true;
 
+  if (attachFiles.length && !(await hasVerifiedOutlineVersion(1, 10))) {
+    console.error('Warning: server-side revision protection is unverified for this Outline installation.');
+  }
   const res = await makeRequest('documents.create', body);
-  const doc = res.data;
+  createdDocument = res.data;
+  if (!createdDocument?.id) throw new Error('Document creation was not confirmed. Check the target collection before trying again.');
+  let doc = createdDocument;
 
-  const attachFiles = getMulti('--attach');
   const attachName = get('--attach-name');
-  const attachedLinks = [];
 
   if (attachFiles.length > 0) {
+    const revision = documentRevision(doc, doc.id);
     for (let i = 0; i < attachFiles.length; i++) {
       const fp = attachFiles[i];
-      if (!existsSync(fp)) {
-        console.error(`Warning: file not found, skipping: ${fp}`);
-        continue;
-      }
-
       const ext = fp.toLowerCase().split('.').pop();
       const mimeMap = {
         pdf: 'application/pdf',
@@ -168,19 +178,19 @@ try {
         documentId: doc.id,
       });
 
-      const link = `[${attachment.name}](/api/attachments.redirect?id=${attachment.id})`;
+      if (!attachment?.id) throw new Error('Attachment upload was not confirmed.');
+      const link = `[${attachment.name || name}](/api/attachments.redirect?id=${attachment.id})`;
       attachedLinks.push(link);
     }
 
-    if (attachedLinks.length > 0) {
-      const attachText = '\n\n---\n\n**Attachments:**\n' + attachedLinks.map(l => `- ${l}`).join('\n');
-      await makeRequest('documents.update', {
-        id: doc.id,
-        text: attachText,
-        editMode: 'append',
-        done: true,
-      });
-    }
+    const attachText = '\n\n---\n\n**Attachments:**\n' + attachedLinks.map(l => `- ${l}`).join('\n');
+    const updated = await updateAtRevision(makeRequest, doc.id, revision, {
+      text: attachText,
+      editMode: 'append',
+      done: true,
+    });
+    if (updated.data.revision <= revision) throw new Error('Outline did not confirm a new revision for the attachment links.');
+    doc = updated.data;
   }
 
   let breadcrumb = null;
@@ -196,7 +206,7 @@ try {
   );
 
   if (has('--json')) {
-    console.log(JSON.stringify({ ...res, breadcrumb, cleaned }, null, 2));
+    console.log(JSON.stringify({ ...res, data: doc, breadcrumb, cleaned }, null, 2));
     process.exit(0);
   }
 
@@ -214,6 +224,24 @@ try {
   }
   printCleaned(cleaned);
 } catch (e) {
-  console.error(`Error: ${e.message}`);
+  if (createdDocument?.id && attachFiles.length) {
+    const recovery = `Read document ${createdDocument.id} and check its attachment links before continuing. Use the existing document; do not run create again.`;
+    if (has('--json')) {
+      console.log(JSON.stringify({
+        status: 'partial',
+        documentId: createdDocument.id,
+        url: createdDocument.url,
+        uploadedLinks: attachedLinks,
+        error: e.message,
+        recovery,
+      }, null, 2));
+    } else {
+      console.error(`Document created: ${createdDocument.id}. Attachments were not confirmed. ${e.message}`);
+      if (attachedLinks.length) console.error(`Uploaded links:\n${attachedLinks.join('\n')}`);
+      console.error(recovery);
+    }
+  } else {
+    console.error(`Error: ${e.message}`);
+  }
   process.exit(1);
 }

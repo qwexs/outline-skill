@@ -1,26 +1,40 @@
 #!/usr/bin/env node
-import { makeRequest, getBreadcrumbsForDocuments } from './lib/outline-api.js';
-
-const args = process.argv.slice(2);
-const get = (flag) => { const i = args.indexOf(flag); return i !== -1 && i + 1 < args.length ? args[i + 1] : null; };
-const has = (flag) => args.includes(flag);
-
-if (has('--help') || !get('--query')) {
-  console.log(`Usage: search.js --query <text> [--instance <name>] [--collection <id>] [--date-filter <day|week|month|year>] [--limit <N>] [--json] [--no-breadcrumb]`);
-  process.exit(get('--query') ? 0 : 1);
-}
+import { parseArgs } from 'node:util';
+import { makeRequest, getBreadcrumbsForDocuments, hasVerifiedOutlineVersion, useInstance } from './lib/outline-api.js';
+import { buildSearchBody } from './lib/search-query.js';
 
 try {
-  const body = { query: get('--query'), limit: parseInt(get('--limit') || '25', 10) };
-  if (get('--collection')) body.collectionId = get('--collection');
-  if (get('--date-filter')) body.dateFilter = get('--date-filter');
-
+  const { values } = parseArgs({
+    args: process.argv.slice(2).map(arg => arg.startsWith('-i=') ? '--instance=' + arg.slice(3) : arg),
+    options: {
+      query: { type: 'string' },
+      collection: { type: 'string' },
+      within: { type: 'string' },
+      'created-by': { type: 'string' },
+      'date-filter': { type: 'string' },
+      instance: { type: 'string', short: 'i' },
+      limit: { type: 'string' },
+      json: { type: 'boolean' },
+      'no-breadcrumb': { type: 'boolean' },
+      help: { type: 'boolean' },
+    },
+  });
+  if (values.help) {
+    console.log('Usage: search.js [--query <text>] [--collection <uuid>] [--within <document-uuid>] [--created-by <user-uuid>] [--date-filter <day|week|month|year>] [--instance <name>] [--limit N] [--json] [--no-breadcrumb]');
+    console.log('Supply search text or at least one filter. --within includes the document and its descendants. --created-by filters by original author.');
+    process.exit(0);
+  }
+  const body = buildSearchBody(values);
+  if (values.instance) useInstance(values.instance);
+  if ((values['created-by'] || !body.query) && !await hasVerifiedOutlineVersion(1, 13)) {
+    throw new Error('Author and filter-only searches require a verified Outline 1.13 or newer. Check the instance version or search by keyword.');
+  }
   const res = await makeRequest('documents.search', body);
   const results = res.data || [];
   const docs = results.map((r) => r.document).filter(Boolean);
 
   let breadcrumbs = new Map();
-  if (!has('--no-breadcrumb') && docs.length > 0) {
+  if (!values['no-breadcrumb'] && docs.length > 0) {
     try {
       // Cap parent walks for large result sets — still useful for top hits
       breadcrumbs = await getBreadcrumbsForDocuments(docs.slice(0, 25));
@@ -29,7 +43,7 @@ try {
     }
   }
 
-  if (has('--json')) {
+  if (values.json) {
     const enriched = results.map((r) => ({
       ...r,
       breadcrumb: r.document?.id ? breadcrumbs.get(r.document.id) || null : null,

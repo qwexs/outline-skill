@@ -7,21 +7,13 @@
 // returns null). Pass --document-id when you want a filter, omit it for the
 // global list.
 //
-// Modern Outline uses two-phase upload:
-//   1) attachments.create { name, contentType, size, documentId? }
-//      → { attachment, uploadUrl, form }
-//   2) multipart POST file to uploadUrl (relative /api/files.create or S3)
-//      with form fields + file field "file". Do NOT send base64 to create.
+// Two-phase file transfer is shared with document create/update. A request
+// with just a name and size reserves attachment metadata without sending bytes.
 
-import {
-  makeRequest,
-  getClient,
-  resolveOutlineUrl,
-  isOutlineHost,
-} from './lib/outline-api.js';
+import { makeRequest, getClient, uploadAttachment } from './lib/outline-api.js';
 import { printCleaned, unlinkTempSources } from './lib/temp-source.js';
-import { readFileSync, statSync } from 'fs';
-import { basename, extname } from 'path';
+import { statSync } from 'node:fs';
+import { basename } from 'node:path';
 
 const args = process.argv.slice(2);
 const get = (flag) => {
@@ -30,84 +22,16 @@ const get = (flag) => {
 };
 const has = (flag) => args.includes(flag);
 
-/** Guess MIME from extension when --content-type is omitted. */
-function guessContentType(name) {
-  const ext = extname(name || '').toLowerCase().replace(/^\./, '');
-  const map = {
-    jpg: 'image/jpeg',
-    jpeg: 'image/jpeg',
-    png: 'image/png',
-    webp: 'image/webp',
-    gif: 'image/gif',
-    pdf: 'application/pdf',
-    md: 'text/markdown',
-    markdown: 'text/markdown',
-    txt: 'text/plain',
-    json: 'application/json',
-    svg: 'image/svg+xml',
-    csv: 'text/csv',
-    html: 'text/html',
-    htm: 'text/html',
-  };
-  return map[ext] || 'application/octet-stream';
-}
-
-/**
- * Phase 2 of Outline attachment upload.
- * - Local storage: uploadUrl is often `/api/files.create` (relative) → needs Bearer.
- * - Object storage: uploadUrl is a signed absolute URL → form fields only, no Bearer.
- */
-async function uploadToSignedUrl(uploadUrl, form, filePath, contentType, name) {
-  const absoluteUrl = resolveOutlineUrl(uploadUrl);
-  const fd = new FormData();
-
-  for (const [key, value] of Object.entries(form || {})) {
-    fd.append(key, value == null ? '' : String(value));
-  }
-
-  const bytes = readFileSync(filePath);
-  // Blob accepts Uint8Array in Bun/Node modern runtimes
-  const blob = new Blob([bytes], { type: contentType || 'application/octet-stream' });
-  fd.append('file', blob, name);
-
-  const headers = {};
-  // Same-origin Outline upload endpoints require the API token.
-  // External signed URLs (S3 etc.) reject extra Authorization headers.
-  if (isOutlineHost(uploadUrl)) {
-    headers.Authorization = `Bearer ${getClient().apiToken}`;
-  }
-
-  const res = await fetch(absoluteUrl, {
-    method: 'POST',
-    headers,
-    body: fd,
-  });
-
-  const text = await res.text().catch(() => '');
-  let body = text;
-  try {
-    body = text ? JSON.parse(text) : null;
-  } catch {
-    /* keep raw text */
-  }
-
-  if (!res.ok) {
-    const detail = typeof body === 'string' ? body : JSON.stringify(body);
-    throw new Error(`Upload to ${absoluteUrl} failed ${res.status}: ${detail.slice(0, 500)}`);
-  }
-
-  return { status: res.status, ok: true, url: absoluteUrl, body };
-}
-
 if (has('--help')) {
   console.log(`Usage: attachments.js --action list [--document-id <id>] [--json]
        attachments.js --action create --file <path> [--name <n>] [--content-type <t>] [--document-id <id>]
+       attachments.js --action create --name <n> --size <bytes> [--content-type <t>]
        attachments.js --action delete --attachment-id <id>
        attachments.js --action redirect --attachment-id <id>
 
 Actions:
   list      List attachments (optionally filtered by --document-id)
-  create    Two-phase upload: attachments.create + multipart POST to uploadUrl
+  create    Upload a file, or reserve metadata only with --name and --size
   delete    Permanently delete an attachment
   redirect  Get a temporary signed URL for downloading an attachment
 
@@ -119,7 +43,7 @@ Options:
   --name <name>          Display name (for create; default: filename)
   --content-type <type>  MIME type (for create; auto-guessed from extension)
   --size <bytes>         File size in bytes (for create; auto-detected from --file)
-  --json                 Output raw JSON
+  --json                 Output JSON (upload credentials are omitted)
   --keep                 Keep --file paths under tmp/temp/.tmp (default: delete after a successful upload)
 
 Content-type auto-guess: jpg/jpeg, png, webp, gif, pdf, md, txt, json, svg, csv, html
@@ -157,69 +81,66 @@ try {
     });
   } else if (action === 'create') {
     const file = get('--file');
-    if (!file) {
-      console.error('Error: --file is required for create.');
-      process.exit(1);
-    }
-
-    const filePath = file;
-    const name = get('--name') || basename(filePath);
-    const contentType = get('--content-type') || guessContentType(name);
-    const size = parseInt(get('--size') || `${statSync(filePath).size}`, 10);
-
-    // Phase 1: reserve attachment slot — never send base64 content here.
-    const body = { name, contentType, size };
-    if (get('--document-id')) body.documentId = get('--document-id');
-
-    const res = await makeRequest('attachments.create', body);
-    const data = res.data || {};
-    const a = data.attachment || data;
-    const uploadUrl = data.uploadUrl;
-    const form = data.form;
-
-    let uploadStatus = null;
-    if (uploadUrl) {
-      uploadStatus = await uploadToSignedUrl(uploadUrl, form, filePath, contentType, name);
+    const name = get('--name') || (file && basename(file));
+    const requestedSize = get('--size');
+    if (!name || (!file && requestedSize == null))
+      throw new Error('Provide --file, or --name and --size to reserve metadata only.');
+    if (has('--size') && (!/^\d+$/.test(requestedSize ?? '') || !Number.isSafeInteger(Number(requestedSize))))
+      throw new Error('--size must be a nonnegative integer in bytes.');
+    const stat = file && statSync(file);
+    if (stat && !stat.isFile()) throw new Error('--file must be a regular file.');
+    const size = stat ? stat.size : Number(requestedSize);
+    if (stat && requestedSize != null && Number(requestedSize) !== size)
+      throw new Error('--size does not match the file size.');
+    const contentType = get('--content-type') || getClient().guessContentType(name);
+    const documentId = get('--document-id');
+    let raw, uploadStatus = null;
+    if (file) {
+      try {
+        const result = await uploadAttachment({ filePath: file, name, contentType, documentId });
+        raw = result.raw;
+        if (!result.uploadStatus?.ok)
+          throw Object.assign(new Error('File upload was not confirmed.'), { attachmentId: result.attachment?.id });
+        uploadStatus = { ok: true, status: result.uploadStatus.status };
+      } catch (error) {
+        if (!error.attachmentId) throw error;
+        const message = 'File upload was not confirmed. Check this attachment before retrying. The source file was kept.';
+        if (has('--json')) console.log(JSON.stringify({
+          data: { attachment: { id: error.attachmentId } }, uploadStatus: { ok: false, state: 'unconfirmed' },
+          redirectPath: null, markdown: null, cleaned: [], error: error.message, message,
+        }, null, 2));
+        else console.error(`Attachment ${error.attachmentId}: ${message} ${error.message}`);
+        process.exit(1);
+      }
     } else {
-      console.error(
-        'Warning: attachments.create did not return uploadUrl — file bytes were not uploaded. ' +
-          'Attachment metadata may exist but content will be empty.'
-      );
+      raw = await makeRequest('attachments.create', { name, contentType, size, ...(documentId ? { documentId } : {}) });
     }
 
-    const redirectPath = a?.url || (a?.id ? `/api/attachments.redirect?id=${a.id}` : null);
-    const markdown = redirectPath ? `![${name}](${redirectPath})` : null;
-    const cleaned = uploadUrl
-      ? unlinkTempSources([filePath], { keep: has('--keep') })
-      : [];
-
+    const a = raw.data?.attachment || raw.data;
+    if (!a?.id) throw new Error('Outline did not confirm the attachment ID. Check attachments before retrying.');
+    const redirectPath = `/api/attachments.redirect?id=${encodeURIComponent(a.id)}`;
+    const markdown = uploadStatus ? `![${name}](${redirectPath})` : null;
+    const cleaned = file ? unlinkTempSources([file], { keep: has('--keep') }) : [];
     if (has('--json')) {
-      console.log(
-        JSON.stringify(
-          {
-            ...res,
-            uploadStatus,
-            redirectPath,
-            markdown,
-            cleaned,
-          },
-          null,
-          2
-        )
-      );
+      // The create response and storage receipt may contain a bearer URL, form or signed headers.
+      const attachment = { id: a.id, name: a.name, contentType: a.contentType, size: a.size, documentId: a.documentId, url: redirectPath };
+      console.log(JSON.stringify({
+        status: raw.status, ok: raw.ok,
+        data: raw.data.attachment ? { attachment } : attachment,
+        uploadStatus, redirectPath, markdown, cleaned,
+      }, null, 2));
       process.exit(0);
     }
 
-    console.log(`✅ Attachment created${uploadUrl ? ' + uploaded' : ' (no uploadUrl)'}\n`);
+    console.log(uploadStatus ? '✅ Attachment created + uploaded' : 'Attachment metadata reserved. No file was uploaded.');
     console.log(`ID:   ${a.id}`);
     console.log(`Name: ${a.name || name}`);
     console.log(`Type: ${a.contentType || contentType}`);
-    console.log(`Size: ${a.size != null ? `${a.size} bytes` : `${size} bytes`}`);
+    console.log(`Size: ${a.size ?? size} bytes`);
     if (a.documentId) console.log(`Doc:  ${a.documentId}`);
-    if (redirectPath) console.log(`Path: ${redirectPath}`);
-    if (a.url) console.log(`URL:  ${a.url}`);
+    console.log(`Path: ${redirectPath}`);
     if (markdown) console.log(`MD:   ${markdown}`);
-    if (uploadStatus) console.log(`Upload: HTTP ${uploadStatus.status} → ${uploadStatus.url}`);
+    if (uploadStatus) console.log(`Upload: HTTP ${uploadStatus.status}`);
     printCleaned(cleaned);
   } else if (action === 'delete') {
     const id = get('--attachment-id');
